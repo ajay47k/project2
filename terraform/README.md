@@ -49,7 +49,7 @@ terraform -chdir=terraform/ecs-express validate
 
 ## Chapter 6 - Step 3: Continuous Delivery workflow
 
-The workflow is in `.github/workflows/cd.yml`. A push to `main` runs the reusable CI workflow, builds and pushes a commit-tagged Docker image to private ECR, and passes its exact digest to the ECS Express staging deployment job. The staging job initializes the S3 backend, validates and plans the infrastructure, applies the saved plan and smoke-tests the application endpoint only when `ENABLE_STAGING_DEPLOYMENT=true`. By default, CD performs a live plan without starting billable ECS resources. App and deployment changes trigger CD; infrastructure-only changes trigger the independent IaC workflow.
+The workflow is in `.github/workflows/cd.yml`. A push to `main` runs the reusable CI workflow, builds and pushes a commit-tagged Docker image to private ECR, and passes its exact digest to the ECS Express staging deployment job. The staging job initializes the S3 backend, validates and plans the infrastructure, applies the saved plan and smoke-tests the application endpoint when `ENABLE_STAGING_DEPLOYMENT=true` or in the explicitly selected temporary deployment mode. By default, CD performs a live plan without starting billable ECS resources. App and deployment changes trigger CD; infrastructure-only changes trigger the independent IaC workflow.
 
 Repository variables required by the workflow:
 
@@ -59,10 +59,14 @@ Repository variables required by the workflow:
 | `AWS_DEPLOY_ROLE_ARN` | Configured and verified: separate main-branch OIDC deployment role, scoped IAM pass-role and state access. |
 | `TF_STATE_BUCKET` | Configured and verified: private, versioned, encrypted S3 backend in `us-east-2`. |
 
-The backend state key is `project2/staging/terraform.tfstate`. Enable S3 versioning, encryption and public-access blocking, and grant the deployment role `s3:ListBucket`, `s3:GetObject` and `s3:PutObject` for the relevant state path, plus `s3:GetObject`, `s3:PutObject`, and `s3:DeleteObject` for the `.tflock` object. The ECR role remains separate and is not granted deployment privileges. The backend bucket, deployment role, IaC role, and GitHub variables were bootstrapped and verified separately.
+The backend state key is `project2/staging/terraform.tfstate`. Enable S3 versioning, encryption and public-access blocking, and grant the deployment role `s3:ListBucket`, `s3:GetObject` and `s3:PutObject` for the relevant state path, plus `s3:GetObject`, `s3:PutObject`, and `s3:DeleteObject` for the `.tflock` object. The deployment role also needs scoped ECS task-definition registration/tagging for the generated staging family and service-deployment/revision read access for the steady-state waiter. The ECR role remains separate and is not granted deployment privileges. The backend bucket, deployment role, IaC role, and GitHub variables were bootstrapped and verified separately.
 
 References: [AWS App Runner availability change](https://docs.aws.amazon.com/apprunner/latest/dg/apprunner-availability-change.html), [App Runner IAM roles](https://docs.aws.amazon.com/apprunner/latest/dg/security_iam_service-with-iam.html), [ECS Express Terraform resource](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/ecs_express_gateway_service).
 
 ## Chapter 7 - Independent staging infrastructure
 
 `terraform/infrastructure/` manages a private staging S3 bucket independently of the application deployment. The `terraform-staging.yml` workflow runs on changes to that module or its workflow, and authenticates with `AWS_IAC_ROLE_ARN`. It uses the shared backend bucket, a distinct state key (`project2/infra/staging.tfstate`), native S3 lockfile, and a dedicated concurrency group. It runs init, format/validate, plan and apply. The Terraform backend bucket itself is never managed by either application or infrastructure module. The production GitHub Environment was created as a placeholder; no production deployment or production credentials are configured.
+
+## Temporary staging smoke test
+
+On the GitHub Actions Continuous Delivery page, choose **Run workflow**, keep the branch `main`, and check `temporary_deployment`. This mode verifies no existing staging cluster is active and requires the saved plan to create exactly the two managed resources. Terraform applies, waits for steady state, and checks the expected Flask response over HTTPS. A repeat plan uses `-detailed-exitcode` to confirm that the persisted state does not require changes. A final cleanup step uses fresh OIDC credentials and destroys the app module even if an earlier test fails. After the run, verify that ECS and its load balancer are no longer active. A temporary run still incurs usage charges while resources exist; ECR and S3 retained resources may incur small ongoing charges. Do not enable the persistent deployment variable for a temporary test.
