@@ -1,0 +1,172 @@
+name: Continuous Delivery
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'app.py'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'requirements.txt'
+      - 'tests/**'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/cd.yml'
+      - 'terraform/ecs-express/**'
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-2
+  ECR_REPOSITORY: simple-flask-app
+  TF_IN_AUTOMATION: 'true'
+
+permissions:
+  contents: read
+
+# Serialize staging deployments; do not interrupt an in-progress Terraform apply.
+concurrency:
+  group: project2-staging-cd
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Run CI tests
+    uses: ./.github/workflows/ci.yml
+
+  build-and-push:
+    name: Build and push Docker image
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image_uri: ${{ steps.image.outputs.image_uri }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Authenticate to AWS using OIDC
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: project2-ecr-push
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag and push Docker image
+        id: image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          set -euo pipefail
+          image="$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
+          docker build -t "$image" .
+          docker push "$image"
+
+          # Pass the exact, immutable digest to the deployment job.
+          digest="$(aws ecr describe-images \
+            --repository-name "$ECR_REPOSITORY" \
+            --image-ids "imageTag=$GITHUB_SHA" \
+            --query 'imageDetails[0].imageDigest' --output text)"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo '::error::Unable to resolve the pushed ECR image digest.'
+            exit 1
+          fi
+          printf 'image_uri=%s/%s@%s\n' "$ECR_REGISTRY" "$ECR_REPOSITORY" "$digest" >> "$GITHUB_OUTPUT"
+
+  deploy-staging:
+    name: Deploy staging with Terraform
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      TF_STATE_KEY: project2/staging/terraform.tfstate
+      TF_VAR_ecr_image_identifier: ${{ needs.build-and-push.outputs.image_uri }}
+    defaults:
+      run:
+        working-directory: terraform/ecs-express
+    steps:
+      - name: Checkout Terraform configuration
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify deployment prerequisites
+        run: |
+          set -euo pipefail
+          if [[ -z "$AWS_DEPLOY_ROLE_ARN" || -z "$TF_STATE_BUCKET" ]]; then
+            echo '::error::Configure AWS_DEPLOY_ROLE_ARN and TF_STATE_BUCKET before enabling staging deployment.'
+            exit 1
+          fi
+
+      - name: Authenticate to AWS using deployment role
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ env.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: project2-staging-deploy
+
+      - name: Confirm the deployment account matches the ECR registry
+        run: |
+          set -euo pipefail
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          registry_account="${TF_VAR_ecr_image_identifier%%.*}"
+          if [[ "$account" != "$registry_account" ]]; then
+            echo '::error::Deployment account does not match the ECR image account.'
+            exit 1
+          fi
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4.0.1
+        with:
+          terraform_version: '1.14.8'
+          terraform_wrapper: false
+
+      - name: Terraform init (S3 remote state)
+        run: |
+          terraform init -input=false -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" \
+            -backend-config="key=$TF_STATE_KEY" \
+            -backend-config="region=$AWS_REGION" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      - name: Terraform format and validate
+        run: |
+          terraform fmt -check
+          terraform validate
+
+      - name: Terraform plan
+        run: terraform plan -input=false -lock-timeout=5m -out=staging.tfplan
+
+      # Opt in to recurring Fargate/load-balancer costs with a repository variable.
+      - name: Terraform apply
+        if: vars.ENABLE_STAGING_DEPLOYMENT == 'true'
+        run: terraform apply -input=false -lock-timeout=5m staging.tfplan
+
+      - name: Smoke test staging endpoint
+        if: vars.ENABLE_STAGING_DEPLOYMENT == 'true'
+        run: |
+          set -euo pipefail
+          url="$(terraform output -raw service_url)"
+          if [[ "$url" != https://* ]]; then
+            url="https://$url"
+          fi
+          curl --fail --silent --show-error --retry 8 --retry-delay 10 \
+            --retry-all-errors --max-time 20 "${url%/}/" \
+            | grep -F 'Hello from inside a Docker Container!'
+          printf '### Staging deployed\n\n%s\n' "$url" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report plan-only mode
+        if: vars.ENABLE_STAGING_DEPLOYMENT != 'true'
+        run: echo 'Staging plan validated. Set ENABLE_STAGING_DEPLOYMENT=true to permit billable ECS deployment.' >> "$GITHUB_STEP_SUMMARY"
