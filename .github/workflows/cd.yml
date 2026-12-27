@@ -13,6 +13,12 @@ on:
       - '.github/workflows/cd.yml'
       - 'terraform/ecs-express/**'
   workflow_dispatch:
+    inputs:
+      temporary_deployment:
+        description: 'Deploy an ephemeral staging service, smoke test, then destroy it'
+        type: boolean
+        required: true
+        default: false
 
 env:
   AWS_REGION: us-east-2
@@ -83,7 +89,7 @@ jobs:
     name: Deploy staging with Terraform
     needs: build-and-push
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 80
     permissions:
       contents: read
       id-token: write
@@ -92,6 +98,7 @@ jobs:
       TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
       TF_STATE_KEY: project2/staging/terraform.tfstate
       TF_VAR_ecr_image_identifier: ${{ needs.build-and-push.outputs.image_uri }}
+      PERSISTENT_DEPLOYMENT: ${{ vars.ENABLE_STAGING_DEPLOYMENT }}
     defaults:
       run:
         working-directory: terraform/ecs-express
@@ -149,13 +156,31 @@ jobs:
       - name: Terraform plan
         run: terraform plan -input=false -lock-timeout=5m -out=staging.tfplan
 
+      - name: Confirm temporary deployment will not touch existing resources
+        id: temporary_guard
+        if: github.event_name == 'workflow_dispatch' && inputs.temporary_deployment
+        run: |
+          set -euo pipefail
+          # Temporary mode must never destroy an already-running staging service.
+          # Require an entirely new, clean deployment and no persistent opt-in.
+          if [[ "$PERSISTENT_DEPLOYMENT" == 'true' ]]; then
+            echo '::error::Disable persistent deployment before requesting a temporary test.'
+            exit 1
+          fi
+          existing="$(aws ecs describe-clusters --clusters project2-staging \
+            --query 'length(clusters[?status!=`INACTIVE`])' --output text)"
+          test "$existing" = '0'
+          terraform show -json staging.tfplan | jq -e \
+            '([.resource_changes[] | select(.mode == "managed")] | length) == 2 and all(.resource_changes[] | select(.mode == "managed"); .change.actions == ["create"])' >/dev/null
+
       # Opt in to recurring Fargate/load-balancer costs with a repository variable.
       - name: Terraform apply
-        if: vars.ENABLE_STAGING_DEPLOYMENT == 'true'
+        id: apply
+        if: (github.event_name == 'workflow_dispatch' && inputs.temporary_deployment && steps.temporary_guard.conclusion == 'success') || (vars.ENABLE_STAGING_DEPLOYMENT == 'true' && !inputs.temporary_deployment)
         run: terraform apply -input=false -lock-timeout=5m staging.tfplan
 
       - name: Smoke test staging endpoint
-        if: vars.ENABLE_STAGING_DEPLOYMENT == 'true'
+        if: steps.apply.conclusion == 'success'
         run: |
           set -euo pipefail
           url="$(terraform output -raw service_url)"
@@ -167,6 +192,29 @@ jobs:
             | grep -F 'Hello from inside a Docker Container!'
           printf '### Staging deployed\n\n%s\n' "$url" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Verify state prevents unnecessary recreation
+        if: github.event_name == 'workflow_dispatch' && inputs.temporary_deployment && steps.apply.conclusion == 'success'
+        run: terraform plan -input=false -lock-timeout=5m -detailed-exitcode
+
+      - name: Refresh AWS credentials for temporary cleanup
+        id: cleanup_auth
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.temporary_deployment && steps.temporary_guard.conclusion == 'success'
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ env.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: project2-staging-cleanup
+
+      - name: Destroy temporary staging resources (even if test fails)
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.temporary_deployment && steps.temporary_guard.conclusion == 'success' && steps.cleanup_auth.conclusion == 'success'
+        run: |
+          set -euo pipefail
+          terraform destroy -auto-approve -input=false -lock-timeout=5m
+          existing="$(aws ecs describe-clusters --clusters project2-staging \
+            --query 'length(clusters[?status!=`INACTIVE`])' --output text)"
+          test "$existing" = '0'
+          printf '### Temporary staging cleaned up\n\nNo active project2-staging cluster remains.\n' >> "$GITHUB_STEP_SUMMARY"
+
       - name: Report plan-only mode
-        if: vars.ENABLE_STAGING_DEPLOYMENT != 'true'
+        if: vars.ENABLE_STAGING_DEPLOYMENT != 'true' && !inputs.temporary_deployment
         run: echo 'Staging plan validated. Set ENABLE_STAGING_DEPLOYMENT=true to permit billable ECS deployment.' >> "$GITHUB_STEP_SUMMARY"
