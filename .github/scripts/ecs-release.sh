@@ -30,16 +30,25 @@ case "$action" in
   latest)
     latest_deployment | jq -er '.serviceDeploymentArn'
     ;;
-  verify)
+  verify|verify-active)
     image="$4"
     url="$5"
     deployment="$(latest_deployment)"
     status="$(jq -er '.status' <<< "$deployment")"
-    if [[ "$status" != SUCCESSFUL ]]; then
-      printf 'ECS release did not succeed: %s\n' "$status" >&2
-      exit 1
-    fi
-    revision="$(jq -er '.targetServiceRevisionArn' <<< "$deployment")"
+    case "$status:$action" in
+      SUCCESSFUL:*)
+        revision="$(jq -er '.targetServiceRevisionArn' <<< "$deployment")"
+        ;;
+      ROLLBACK_SUCCESSFUL:verify-active)
+        arn="$(jq -er '.serviceDeploymentArn' <<< "$deployment")"
+        revision="$(aws ecs describe-service-deployments --service-deployment-arns "$arn" \
+          --query 'serviceDeployments[0].rollback.serviceRevisionArn' --output text)"
+        ;;
+      *)
+        printf 'ECS release did not succeed: %s\n' "$status" >&2
+        exit 1
+        ;;
+    esac
     verify_revision_image "$revision" "$image"
     smoke_test "$url"
     printf 'Verified deployment %s (%s)\n' "$(jq -r '.serviceDeploymentArn' <<< "$deployment")" "$image"

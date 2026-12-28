@@ -10,8 +10,10 @@ on:
       - 'requirements.txt'
       - 'tests/**'
       - '.github/scripts/ecs-release.sh'
+      - '.github/scripts/temporary-staging.sh'
       - '.github/workflows/ci.yml'
       - '.github/workflows/cd.yml'
+      - '.github/workflows/release-production-app.yml'
       - 'terraform/ecs-express/**'
   workflow_dispatch:
     inputs:
@@ -24,10 +26,6 @@ on:
         description: 'Previous ECR sha256 digest for the temporary staging rollout and rollback rehearsal'
         type: string
         required: false
-      promote_to_production:
-        description: 'Send the staging-verified image to the production app approval gate'
-        type: boolean
-        default: false
 
 env:
   AWS_REGION: us-east-2
@@ -45,6 +43,7 @@ jobs:
   build-and-push:
     name: Build and push Docker image
     needs: test
+    if: github.repository == 'ajay47k/project2' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     concurrency:
       group: project2-image-${{ github.sha }}
@@ -86,7 +85,7 @@ jobs:
             test "$baseline" = "$REHEARSAL_BASELINE_DIGEST"
           fi
           image="$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
-          docker build -t "$image" .
+          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$image" .
           docker push "$image"
 
           # Pass the exact, immutable digest to the deployment job.
@@ -115,11 +114,12 @@ jobs:
       AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
       TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
       TF_STATE_KEY: project2/staging/terraform.tfstate
+      STAGING_CLUSTER: project2-staging
       TF_VAR_ecr_image_identifier: ${{ needs.build-and-push.outputs.image_uri }}
       PERSISTENT_DEPLOYMENT: ${{ vars.ENABLE_STAGING_DEPLOYMENT }}
       REHEARSAL_BASELINE_DIGEST: ${{ inputs.rehearsal_baseline_digest }}
-      TEMPORARY_DEPLOYMENT: ${{ inputs.temporary_deployment }}
-      PROMOTE_TO_PRODUCTION: ${{ inputs.promote_to_production }}
+      MANUAL_TEMPORARY_DEPLOYMENT: ${{ inputs.temporary_deployment }}
+      AUTOMATIC_DEPLOYMENT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected && vars.ENABLE_CONTINUOUS_DEPLOYMENT == 'true' }}
     outputs:
       verified_image_uri: ${{ steps.verify_release.outputs.image_uri }}
     defaults:
@@ -131,16 +131,27 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify deployment prerequisites
+      - name: Select the staging deployment mode
         run: |
           set -euo pipefail
-          if [[ -z "$AWS_DEPLOY_ROLE_ARN" || -z "$TF_STATE_BUCKET" ]]; then
-            echo '::error::Configure AWS_DEPLOY_ROLE_ARN and TF_STATE_BUCKET before enabling staging deployment.'
-            exit 1
+          test "$TF_STATE_BUCKET" = 'project2-tfstate-490084508871-us-east-2'
+          mode=plan-only
+          role="$AWS_DEPLOY_ROLE_ARN"
+          session=project2-staging-deploy
+          if [[ "$AUTOMATIC_DEPLOYMENT" == true || "$MANUAL_TEMPORARY_DEPLOYMENT" == true ]]; then
+            test "$GITHUB_REF" = refs/heads/main
+            mode=temporary
+            session="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            role='arn:aws:iam::490084508871:role/project2-github-actions-staging-run'
+            printf 'TF_VAR_staging_run_owner=%s\nTF_STATE_KEY=project2/app/staging-runs/%s.tfstate\nSTAGING_CLUSTER=project2-stage-%s\n' \
+              "$session" "$session" "$session" >> "$GITHUB_ENV"
+          elif [[ "$PERSISTENT_DEPLOYMENT" == true ]]; then
+            mode=persistent
           fi
+          test -n "$role"
           if [[ -n "$REHEARSAL_BASELINE_DIGEST" ]]; then
-            if [[ "$GITHUB_REF" != refs/heads/main || "$TEMPORARY_DEPLOYMENT" != true || "$PROMOTE_TO_PRODUCTION" == true || ! "$REHEARSAL_BASELINE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo '::error::A rehearsal requires main, temporary deployment, a baseline sha256 digest and production promotion disabled.'
+            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$mode" != temporary || ! "$REHEARSAL_BASELINE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo '::error::A rehearsal requires a manual main run, temporary deployment and a baseline sha256 digest.'
               exit 1
             fi
             if [[ "$TF_VAR_ecr_image_identifier" == *"@$REHEARSAL_BASELINE_DIGEST" ]]; then
@@ -148,17 +159,15 @@ jobs:
               exit 1
             fi
           fi
-          if [[ "$PROMOTE_TO_PRODUCTION" == true && ( "$GITHUB_REF" != refs/heads/main || ( "$TEMPORARY_DEPLOYMENT" != true && "$PERSISTENT_DEPLOYMENT" != true ) ) ]]; then
-            echo '::error::Production promotion requires main and a live staging deployment.'
-            exit 1
-          fi
+          printf 'STAGING_MODE=%s\nSTAGING_ROLE=%s\nSTAGING_SESSION_NAME=%s\n' "$mode" "$role" "$session" >> "$GITHUB_ENV"
 
       - name: Authenticate to AWS using deployment role
         uses: aws-actions/configure-aws-credentials@v6.3.2
         with:
-          role-to-assume: ${{ env.AWS_DEPLOY_ROLE_ARN }}
+          role-to-assume: ${{ env.STAGING_ROLE }}
           aws-region: ${{ env.AWS_REGION }}
-          role-session-name: project2-staging-deploy
+          role-session-name: ${{ env.STAGING_SESSION_NAME }}
+          allowed-account-ids: '490084508871'
 
       - name: Confirm the deployment account matches the ECR registry
         run: |
@@ -197,31 +206,19 @@ jobs:
           fi
           terraform plan -input=false -lock-timeout=5m -out=staging.tfplan
 
-      - name: Confirm temporary deployment will not touch existing resources
+      - name: Confirm the temporary plan and cluster belong to this run
         id: temporary_guard
-        if: github.event_name == 'workflow_dispatch' && inputs.temporary_deployment
-        run: |
-          set -euo pipefail
-          # Temporary mode must never destroy an already-running staging service.
-          # Require an entirely new, clean deployment and no persistent opt-in.
-          if [[ "$PERSISTENT_DEPLOYMENT" == 'true' ]]; then
-            echo '::error::Disable persistent deployment before requesting a temporary test.'
-            exit 1
-          fi
-          existing="$(aws ecs describe-clusters --clusters project2-staging \
-            --query 'length(clusters[?status!=`INACTIVE`])' --output text)"
-          test "$existing" = '0'
-          terraform show -json staging.tfplan | jq -e \
-            '([.resource_changes[] | select(.mode == "managed")] | length) == 2 and all(.resource_changes[] | select(.mode == "managed"); .change.actions == ["create"])' >/dev/null
+        if: env.STAGING_MODE == 'temporary'
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/temporary-staging.sh" guard
 
       # Opt in to recurring Fargate/load-balancer costs with a repository variable.
       - name: Terraform apply
         id: apply
-        if: (github.event_name == 'workflow_dispatch' && inputs.temporary_deployment && steps.temporary_guard.conclusion == 'success') || (vars.ENABLE_STAGING_DEPLOYMENT == 'true' && !inputs.temporary_deployment)
+        if: (env.STAGING_MODE == 'temporary' && steps.temporary_guard.conclusion == 'success') || env.STAGING_MODE == 'persistent'
         run: terraform apply -input=false -lock-timeout=5m staging.tfplan
 
       - name: Smoke test staging endpoint
-        if: steps.apply.conclusion == 'success'
+        if: steps.apply.conclusion == 'success' && env.AUTOMATIC_DEPLOYMENT != 'true' && inputs.rehearsal_baseline_digest == ''
         run: |
           set -euo pipefail
           url="$(terraform output -raw service_url)"
@@ -234,17 +231,17 @@ jobs:
           printf '### Staging deployed\n\n%s\n' "$url" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify state prevents unnecessary recreation
-        if: github.event_name == 'workflow_dispatch' && inputs.temporary_deployment && inputs.rehearsal_baseline_digest == '' && steps.apply.conclusion == 'success'
+        if: env.STAGING_MODE == 'temporary' && inputs.rehearsal_baseline_digest == '' && steps.apply.conclusion == 'success'
         run: terraform plan -input=false -lock-timeout=5m -detailed-exitcode
 
       - name: Verify the exact staging release for promotion
         id: verify_release
-        if: inputs.promote_to_production && steps.apply.conclusion == 'success'
+        if: env.AUTOMATIC_DEPLOYMENT == 'true' && steps.apply.conclusion == 'success'
         run: |
           set -euo pipefail
           service="$(terraform output -raw service_arn)"
           url="$(terraform output -raw service_url)"
-          bash "$GITHUB_WORKSPACE/.github/scripts/ecs-release.sh" project2-staging "$service" verify "$TF_VAR_ecr_image_identifier" "$url"
+          bash "$GITHUB_WORKSPACE/.github/scripts/ecs-release.sh" "$STAGING_CLUSTER" "$service" verify "$TF_VAR_ecr_image_identifier" "$url"
           printf 'image_uri=%s\n' "$TF_VAR_ecr_image_identifier" >> "$GITHUB_OUTPUT"
 
       - name: Rehearse a staging update and rollback
@@ -252,7 +249,7 @@ jobs:
         run: |
           set -euo pipefail
           verifier="$GITHUB_WORKSPACE/.github/scripts/ecs-release.sh"
-          cluster=project2-staging
+          cluster="$STAGING_CLUSTER"
           service="$(terraform output -raw service_arn)"
           url="$(terraform output -raw service_url)"
           baseline="${TF_VAR_ecr_image_identifier%@*}@$REHEARSAL_BASELINE_DIGEST"
@@ -284,32 +281,29 @@ jobs:
 
       - name: Refresh AWS credentials for temporary cleanup
         id: cleanup_auth
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.temporary_deployment && steps.temporary_guard.conclusion == 'success'
+        if: always() && env.STAGING_MODE == 'temporary' && steps.temporary_guard.conclusion == 'success' && (steps.apply.outcome == 'success' || steps.apply.outcome == 'failure' || steps.apply.outcome == 'cancelled')
         uses: aws-actions/configure-aws-credentials@v6.3.2
         with:
-          role-to-assume: ${{ env.AWS_DEPLOY_ROLE_ARN }}
+          role-to-assume: ${{ env.STAGING_ROLE }}
           aws-region: ${{ env.AWS_REGION }}
-          role-session-name: project2-staging-cleanup
+          role-session-name: ${{ env.STAGING_SESSION_NAME }}
+          allowed-account-ids: '490084508871'
 
-      - name: Destroy temporary staging resources (even if test fails)
-        if: always() && github.event_name == 'workflow_dispatch' && inputs.temporary_deployment && steps.temporary_guard.conclusion == 'success' && steps.cleanup_auth.conclusion == 'success'
-        run: |
-          set -euo pipefail
-          terraform destroy -auto-approve -input=false -lock-timeout=5m
-          existing="$(aws ecs describe-clusters --clusters project2-staging \
-            --query 'length(clusters[?status!=`INACTIVE`])' --output text)"
-          test "$existing" = '0'
-          printf '### Temporary staging cleaned up\n\nNo active project2-staging cluster remains.\n' >> "$GITHUB_STEP_SUMMARY"
+      - name: Apply the validated destroy plan for this run
+        id: cleanup
+        if: always() && steps.cleanup_auth.conclusion == 'success'
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/temporary-staging.sh" cleanup
 
       - name: Report plan-only mode
-        if: vars.ENABLE_STAGING_DEPLOYMENT != 'true' && !inputs.temporary_deployment
+        if: env.STAGING_MODE == 'plan-only'
         run: echo 'Staging plan validated. Set ENABLE_STAGING_DEPLOYMENT=true to permit billable ECS deployment.' >> "$GITHUB_STEP_SUMMARY"
 
   promote-production:
     name: Promote staging-verified image
     needs: deploy-staging
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.promote_to_production && needs.deploy-staging.outputs.verified_image_uri != ''
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected && vars.ENABLE_CONTINUOUS_DEPLOYMENT == 'true' && needs.deploy-staging.result == 'success' && needs.deploy-staging.outputs.verified_image_uri != ''
     permissions:
+      actions: read
       contents: read
       id-token: write
     uses: ./.github/workflows/release-production-app.yml
