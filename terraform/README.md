@@ -98,7 +98,7 @@ An eligible push to protected `main` enters automatic deployment when `ENABLE_CO
    ```
 
 3. Apply the reviewed foundation plan and verify the prerequisites. Express Mode in public subnets assigns public IP addresses to the tasks. Its managed security groups allow HTTPS at the load balancer and allow the application port from the load balancer to the tasks. Production starts with three Fargate tasks and can scale to six. [AWS Express networking defaults](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/express-service-work.html)
-4. Rehearse staging from **Continuous Delivery** on `main`. Select `temporary_deployment` and set `rehearsal_baseline_digest` to an existing working ECR digest distinct from the candidate. The rehearsal verifies the old revision and the new revision, samples failing canary HTTP traffic, checks restoration of the working digest and verifies temporary cleanup.
+4. Rehearse staging from **Application Continuous Deployment** on `main`. Select `temporary_deployment` and set `rehearsal_baseline_digest` to an existing working ECR digest distinct from the candidate. The rehearsal verifies the old revision and the new revision, samples failing canary HTTP traffic, checks restoration of the working digest and verifies temporary cleanup.
 5. Set `ENABLE_CONTINUOUS_DEPLOYMENT=true` when the foundation and live rehearsal are verified. Observe a new eligible push trigger staging and production without a dispatch or reviewer click. A successful initial release establishes the baseline. A subsequent release exercises ECS Express traffic shifting.
 
 ### Staging and release failure handling
@@ -111,4 +111,4 @@ The workflow stores saved plans under `project2/app/production-plans/` and known
 
 ## Temporary staging smoke test
 
-On the GitHub Actions **Continuous Delivery** page, dispatch from `main` and select `temporary_deployment`. The run validates its dedicated plan, applies it, checks HTTPS and verifies cleanup. Leave the rehearsal digest blank for a smoke test alone. With automatic deployment disabled, eligible pushes use the historical staging plan unless persistent staging is explicitly enabled.
+On the GitHub Actions **Application Continuous Deployment** page, dispatch from `main` and select `temporary_deployment`. The run validates its dedicated plan, applies it, checks HTTPS and verifies cleanup. Leave the rehearsal digest blank for a smoke test alone. With automatic deployment disabled, eligible pushes use the historical staging plan unless persistent staging is explicitly enabled.
