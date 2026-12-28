@@ -272,7 +272,6 @@ jobs:
               if status="$(curl --silent --max-time 4 --output "$traffic_body" --write-out '%{http_code}' "${url%/}/")" \
                 && [[ "$status" == 503 ]] && grep -Fxq 'Temporary staging rollback rehearsal' "$traffic_body"; then
                 printf 'HTTP 503 from the failing staging canary\n' >> "$traffic_log"
-                break
               fi
               sleep 0.2
             done
