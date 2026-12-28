@@ -229,4 +229,5 @@ jobs:
             '{run_id: $run_id, image_uri: $image_uri, source_sha: $source_sha}' \
             | aws s3 cp - "s3://$TF_STATE_BUCKET/$RELEASE_PREFIX/$GITHUB_RUN_ID.json" --sse AES256 --only-show-errors
           printf 'service_url=%s\n' "$url" >> "$GITHUB_OUTPUT"
+          printf 'Verified production endpoint %s\n' "$url"
           printf '### Verified production release\n\nRun ID: `%s`\n\nImage: `%s`\n\nEndpoint: `%s`\n' "$GITHUB_RUN_ID" "$IMAGE_URI" "$url" >> "$GITHUB_STEP_SUMMARY"
