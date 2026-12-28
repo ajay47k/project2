@@ -9,6 +9,7 @@ on:
       - '.dockerignore'
       - 'requirements.txt'
       - 'tests/**'
+      - '.github/scripts/ecs-release.sh'
       - '.github/workflows/ci.yml'
       - '.github/workflows/cd.yml'
       - 'terraform/ecs-express/**'
@@ -19,6 +20,14 @@ on:
         type: boolean
         required: true
         default: false
+      rehearsal_baseline_digest:
+        description: 'Previous ECR sha256 digest for the temporary staging rollout and rollback rehearsal'
+        type: string
+        required: false
+      promote_to_production:
+        description: 'Send the staging-verified image to the production app approval gate'
+        type: boolean
+        default: false
 
 env:
   AWS_REGION: us-east-2
@@ -27,11 +36,6 @@ env:
 
 permissions:
   contents: read
-
-# Serialize staging deployments; do not interrupt an in-progress Terraform apply.
-concurrency:
-  group: project2-staging-cd
-  cancel-in-progress: false
 
 jobs:
   test:
@@ -42,6 +46,9 @@ jobs:
     name: Build and push Docker image
     needs: test
     runs-on: ubuntu-latest
+    concurrency:
+      group: project2-image-${{ github.sha }}
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
@@ -68,8 +75,16 @@ jobs:
         id: image
         env:
           ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          REHEARSAL_BASELINE_DIGEST: ${{ inputs.rehearsal_baseline_digest }}
         run: |
           set -euo pipefail
+          if [[ -n "$REHEARSAL_BASELINE_DIGEST" ]]; then
+            [[ "$REHEARSAL_BASELINE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+            baseline="$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+              --image-ids "imageDigest=$REHEARSAL_BASELINE_DIGEST" \
+              --query 'imageDetails[0].imageDigest' --output text)"
+            test "$baseline" = "$REHEARSAL_BASELINE_DIGEST"
+          fi
           image="$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
           docker build -t "$image" .
           docker push "$image"
@@ -89,7 +104,10 @@ jobs:
     name: Deploy staging with Terraform
     needs: build-and-push
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 100
+    concurrency:
+      group: project2-staging-cd
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
@@ -99,6 +117,11 @@ jobs:
       TF_STATE_KEY: project2/staging/terraform.tfstate
       TF_VAR_ecr_image_identifier: ${{ needs.build-and-push.outputs.image_uri }}
       PERSISTENT_DEPLOYMENT: ${{ vars.ENABLE_STAGING_DEPLOYMENT }}
+      REHEARSAL_BASELINE_DIGEST: ${{ inputs.rehearsal_baseline_digest }}
+      TEMPORARY_DEPLOYMENT: ${{ inputs.temporary_deployment }}
+      PROMOTE_TO_PRODUCTION: ${{ inputs.promote_to_production }}
+    outputs:
+      verified_image_uri: ${{ steps.verify_release.outputs.image_uri }}
     defaults:
       run:
         working-directory: terraform/ecs-express
@@ -113,6 +136,20 @@ jobs:
           set -euo pipefail
           if [[ -z "$AWS_DEPLOY_ROLE_ARN" || -z "$TF_STATE_BUCKET" ]]; then
             echo '::error::Configure AWS_DEPLOY_ROLE_ARN and TF_STATE_BUCKET before enabling staging deployment.'
+            exit 1
+          fi
+          if [[ -n "$REHEARSAL_BASELINE_DIGEST" ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/main || "$TEMPORARY_DEPLOYMENT" != true || "$PROMOTE_TO_PRODUCTION" == true || ! "$REHEARSAL_BASELINE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo '::error::A rehearsal requires main, temporary deployment, a baseline sha256 digest and production promotion disabled.'
+              exit 1
+            fi
+            if [[ "$TF_VAR_ecr_image_identifier" == *"@$REHEARSAL_BASELINE_DIGEST" ]]; then
+              echo '::error::Choose a baseline digest different from the new build.'
+              exit 1
+            fi
+          fi
+          if [[ "$PROMOTE_TO_PRODUCTION" == true && ( "$GITHUB_REF" != refs/heads/main || ( "$TEMPORARY_DEPLOYMENT" != true && "$PERSISTENT_DEPLOYMENT" != true ) ) ]]; then
+            echo '::error::Production promotion requires main and a live staging deployment.'
             exit 1
           fi
 
@@ -154,7 +191,11 @@ jobs:
           terraform validate
 
       - name: Terraform plan
-        run: terraform plan -input=false -lock-timeout=5m -out=staging.tfplan
+        run: |
+          if [[ -n "$REHEARSAL_BASELINE_DIGEST" ]]; then
+            export TF_VAR_ecr_image_identifier="${TF_VAR_ecr_image_identifier%@*}@$REHEARSAL_BASELINE_DIGEST"
+          fi
+          terraform plan -input=false -lock-timeout=5m -out=staging.tfplan
 
       - name: Confirm temporary deployment will not touch existing resources
         id: temporary_guard
@@ -193,8 +234,53 @@ jobs:
           printf '### Staging deployed\n\n%s\n' "$url" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify state prevents unnecessary recreation
-        if: github.event_name == 'workflow_dispatch' && inputs.temporary_deployment && steps.apply.conclusion == 'success'
+        if: github.event_name == 'workflow_dispatch' && inputs.temporary_deployment && inputs.rehearsal_baseline_digest == '' && steps.apply.conclusion == 'success'
         run: terraform plan -input=false -lock-timeout=5m -detailed-exitcode
+
+      - name: Verify the exact staging release for promotion
+        id: verify_release
+        if: inputs.promote_to_production && steps.apply.conclusion == 'success'
+        run: |
+          set -euo pipefail
+          service="$(terraform output -raw service_arn)"
+          url="$(terraform output -raw service_url)"
+          bash "$GITHUB_WORKSPACE/.github/scripts/ecs-release.sh" project2-staging "$service" verify "$TF_VAR_ecr_image_identifier" "$url"
+          printf 'image_uri=%s\n' "$TF_VAR_ecr_image_identifier" >> "$GITHUB_OUTPUT"
+
+      - name: Rehearse a staging update and rollback
+        if: inputs.rehearsal_baseline_digest != '' && steps.apply.conclusion == 'success'
+        run: |
+          set -euo pipefail
+          verifier="$GITHUB_WORKSPACE/.github/scripts/ecs-release.sh"
+          cluster=project2-staging
+          service="$(terraform output -raw service_arn)"
+          url="$(terraform output -raw service_url)"
+          baseline="${TF_VAR_ecr_image_identifier%@*}@$REHEARSAL_BASELINE_DIGEST"
+          bash "$verifier" "$cluster" "$service" verify "$baseline" "$url"
+          baseline_deployment="$(bash "$verifier" "$cluster" "$service" latest)"
+
+          terraform apply -auto-approve -input=false -lock-timeout=5m
+          bash "$verifier" "$cluster" "$service" verify "$TF_VAR_ecr_image_identifier" "$url"
+          stable_deployment="$(bash "$verifier" "$cluster" "$service" latest)"
+          test "$baseline_deployment" != "$stable_deployment"
+
+          if [[ "$url" != https://* ]]; then
+            url="https://$url"
+          fi
+          traffic_log="$RUNNER_TEMP/staging-canary-http-status.log"
+          (
+            while true; do
+              curl --silent --max-time 4 --output /dev/null --write-out '%{http_code}\n' "${url%/}/" >> "$traffic_log" || true
+              sleep 0.2
+            done
+          ) &
+          traffic_pid=$!
+          trap 'kill "$traffic_pid" 2>/dev/null || true' EXIT
+
+          TF_VAR_rehearse_failed_rollout=true terraform apply -auto-approve -input=false -lock-timeout=5m
+          bash "$verifier" "$cluster" "$service" verify-rollback "$stable_deployment" "$TF_VAR_ecr_image_identifier" "$url"
+          grep -m 1 -x '503' "$traffic_log"
+          printf '### Staging rollout and rollback verified\n\nBaseline: `%s`\n\nRestored: `%s`\n' "$baseline" "$TF_VAR_ecr_image_identifier" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Refresh AWS credentials for temporary cleanup
         id: cleanup_auth
@@ -218,3 +304,14 @@ jobs:
       - name: Report plan-only mode
         if: vars.ENABLE_STAGING_DEPLOYMENT != 'true' && !inputs.temporary_deployment
         run: echo 'Staging plan validated. Set ENABLE_STAGING_DEPLOYMENT=true to permit billable ECS deployment.' >> "$GITHUB_STEP_SUMMARY"
+
+  promote-production:
+    name: Promote staging-verified image
+    needs: deploy-staging
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.promote_to_production && needs.deploy-staging.outputs.verified_image_uri != ''
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/release-production-app.yml
+    with:
+      image_uri: ${{ needs.deploy-staging.outputs.verified_image_uri }}

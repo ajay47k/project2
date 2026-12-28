@@ -23,6 +23,28 @@ variable "ecr_image_identifier" {
   }
 }
 
+variable "rehearse_failed_rollout" {
+  description = "Serve synthetic HTTP errors during an ephemeral staging rehearsal."
+  type        = bool
+  default     = false
+}
+
+locals {
+  # Keep ALB probes healthy so the canary receives traffic and triggers the
+  # managed rollout alarm. The temporary deployment guard isolates this mode.
+  rehearsal_app = <<-PYTHON
+    from wsgiref.simple_server import make_server
+
+    def application(environ, start_response):
+        is_health_check = environ.get("HTTP_USER_AGENT") == "ELB-HealthChecker/2.0"
+        status = "200 OK" if is_health_check else "503 Service Unavailable"
+        start_response(status, [("Content-Type", "text/plain")])
+        return [b"Temporary staging rollback rehearsal"]
+
+    make_server("0.0.0.0", 8080, application).serve_forever()
+  PYTHON
+}
+
 resource "aws_ecs_cluster" "staging" {
   name = "project2-staging"
 }
@@ -44,11 +66,12 @@ resource "aws_ecs_express_gateway_service" "staging" {
   cpu                     = "256"
   memory                  = "512"
   health_check_path       = "/"
-  wait_for_steady_state   = true
+  wait_for_steady_state   = !var.rehearse_failed_rollout
 
   primary_container {
     image          = var.ecr_image_identifier
     container_port = 8080
+    command        = var.rehearse_failed_rollout ? ["python", "-c", local.rehearsal_app] : null
   }
 
   # A single task for this learning/staging environment.
