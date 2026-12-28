@@ -65,7 +65,17 @@ References: [AWS App Runner availability change](https://docs.aws.amazon.com/app
 
 ## Chapter 7 - Independent staging infrastructure
 
-`terraform/infrastructure/` manages a private staging S3 bucket independently of the application deployment. The `terraform-staging.yml` workflow runs on changes to that module or its workflow, and authenticates with `AWS_IAC_ROLE_ARN`. It uses the shared backend bucket, a distinct state key (`project2/infra/staging.tfstate`), native S3 lockfile, and a dedicated concurrency group. It runs init, format/validate, plan and apply. The Terraform backend bucket itself is never managed by either application or infrastructure module. The production GitHub Environment was created as a placeholder; no production deployment or production credentials are configured.
+`terraform/infrastructure/` manages a private staging S3 bucket independently of the application deployment. The `terraform-staging.yml` workflow runs on changes to that module or its workflow, and authenticates with `AWS_IAC_ROLE_ARN`. It uses the shared backend bucket, a distinct state key (`project2/infra/staging.tfstate`), native S3 lockfile, and a dedicated concurrency group. It runs init, format/validate, plan and apply. The Terraform backend bucket itself is never managed by either application or infrastructure module.
+
+## Chapter 7 - Protected production infrastructure
+
+`terraform/production/` is a separate root module with `production.tfvars`. It manages a private production application-infrastructure S3 bucket (not the running Flask service). The production state key is `project2/infra/production.tfstate`; the staging state keys remain unchanged. The production bucket has public access blocked and Terraform destroy prevention.
+
+Run **Deploy Production Infrastructure** manually on `main` from GitHub Actions. The plan job assumes the read-only `project2-production-plan` OIDC role, reads production state, validates the module, and creates an exact saved plan. Review the plan in the job summary. The dependent apply job targets the protected `production` environment and waits for approval by `ajay47k` before obtaining the `project2-production-apply` OIDC role. Administrator bypass is disabled; deployment is restricted to `main`. Self-review is permitted for this single-user learning project. Apply locks production state and executes only the approved plan. If the state has changed, the saved plan is stale and must be regenerated. A plan artifact expires after one day; start a new complete run if it expires (or if rerunning only apply). No permanent access keys are used.
+
+The repository is public, so the PR check deliberately uses credential-free `terraform validate` and a mocked Terraform plan for the production module; it does not expose production state or AWS roles to untrusted PR code. The real authenticated production plan is generated only on the manual main-branch workflow. The current plan has no secrets; revisit plan artifact handling before adding sensitive resources because artifacts in public repositories may be readable by others.
+
+Production approval provisions only the sample S3 application-infrastructure bucket. Production ECS application rollout is not included in this independent IaC exercise. Do not approve a run unless you intend to provision the resources shown in its plan.
 
 ## Temporary staging smoke test
 

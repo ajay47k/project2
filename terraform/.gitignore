@@ -3,6 +3,7 @@
 *.tfstate.*
 .terraform.tfstate.lock.info
 *.tfvars
+!production/production.tfvars
 *.tfvars.json
 *.tfplan
 crash.log
