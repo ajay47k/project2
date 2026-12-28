@@ -77,6 +77,38 @@ The repository is public, so the PR check deliberately uses credential-free `ter
 
 Production approval provisions only the sample S3 application-infrastructure bucket. Production ECS application rollout is not included in this independent IaC exercise. Do not approve a run unless you intend to provision the resources shown in its plan.
 
+## Chapter 9 - Continuous Deployment
+
+An eligible push to protected `main` enters automatic deployment when `ENABLE_CONTINUOUS_DEPLOYMENT=true`. GitHub Actions verifies a digest on temporary ECS Express staging, checks its cleanup, then promotes that same digest. The production workflow checks that the originating commit is still the tip of `main`, applies its stored plan, and verifies the active ECS revision and HTTPS response.
+
+| Terraform root | Backend key | Owner |
+|---|---|---|
+| `terraform/production-app-foundation/` | `project2/app/foundation.tfstate` | AWS administrator |
+| `terraform/production-app/` | `project2/app/production.tfstate` | Production app release workflow |
+| `terraform/ecs-express/` in temporary mode | `project2/app/staging-runs/<run-id>-<attempt>.tfstate` | Scoped staging OIDC role |
+
+### Bootstrap and verification
+
+1. Configure the GitHub environment `production-app` with exactly one custom deployment rule for branch `main`. The app environment uses branch protection and automatic checks in place of a reviewer pause. The Chapter 7 S3 infrastructure workflow still uses the separate `production` environment and its review gate.
+2. From the Project 2 root and an authorized AWS session, initialize and review the foundation. It creates the production VPC, cluster, CloudWatch log group and scoped IAM roles. It also creates the run-owned staging role.
+
+   ```powershell
+   terraform -chdir=terraform/production-app-foundation init -input=false -lockfile=readonly -backend-config="bucket=project2-tfstate-490084508871-us-east-2" -backend-config="key=project2/app/foundation.tfstate" -backend-config="region=us-east-2" -backend-config="encrypt=true" -backend-config="use_lockfile=true"
+   terraform -chdir=terraform/production-app-foundation plan -input=false -out=foundation.tfplan
+   ```
+
+3. Apply the reviewed foundation plan and verify the prerequisites. Express Mode in public subnets assigns public IP addresses to the tasks. Its managed security groups allow HTTPS at the load balancer and allow the application port from the load balancer to the tasks. Production starts with three Fargate tasks and can scale to six. [AWS Express networking defaults](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/express-service-work.html)
+4. Rehearse staging from **Continuous Delivery** on `main`. Select `temporary_deployment` and set `rehearsal_baseline_digest` to an existing working ECR digest distinct from the candidate. The rehearsal verifies the old revision and the new revision, samples failing canary HTTP traffic, checks restoration of the working digest and verifies temporary cleanup.
+5. Set `ENABLE_CONTINUOUS_DEPLOYMENT=true` when the foundation and live rehearsal are verified. Observe a new eligible push trigger staging and production without a dispatch or reviewer click. A successful initial release establishes the baseline. A subsequent release exercises ECS Express traffic shifting.
+
+### Staging and release failure handling
+
+Temporary staging uses cluster and service names `project2-stage-<run-id>-<attempt>`. The initial plan must create exactly those tagged resources. Cleanup compares the live cluster and service with the run identity, checks state ownership and applies a saved destroy plan. A live service missing its state entry requires reconciliation before cleanup. The historic shared staging root retains its established resource and state names.
+
+A failed staging or cleanup step stops production promotion. Production accepts a saved plan containing creates, updates or no-ops, checks the plan checksum, serializes updates and rejects superseded main commits. It verifies the expected digest and app response before saving a known-good release record. ECS Express handles alarm-based rollback during an update. For an operator-initiated restore, dispatch **Release Production App** on `main` with a previously verified production run ID.
+
+The workflow stores saved plans under `project2/app/production-plans/` and known-good release records under `project2/app/production-releases/` in the private state bucket. Retain the relevant ECR digests and release records for rollback. Scope any saved-plan expiration rule to the plan prefix.
+
 ## Temporary staging smoke test
 
-On the GitHub Actions Continuous Delivery page, choose **Run workflow**, keep the branch `main`, and check `temporary_deployment`. This mode verifies no existing staging cluster is active and requires the saved plan to create exactly the two managed resources. Terraform applies, waits for steady state, and checks the expected Flask response over HTTPS. A repeat plan uses `-detailed-exitcode` to confirm that the persisted state does not require changes. A final cleanup step uses fresh OIDC credentials and destroys the app module even if an earlier test fails. After the run, verify that ECS and its load balancer are no longer active. A temporary run still incurs usage charges while resources exist; ECR and S3 retained resources may incur small ongoing charges. Do not enable the persistent deployment variable for a temporary test.
+On the GitHub Actions **Continuous Delivery** page, dispatch from `main` and select `temporary_deployment`. The run validates its dedicated plan, applies it, checks HTTPS and verifies cleanup. Leave the rehearsal digest blank for a smoke test alone. With automatic deployment disabled, eligible pushes use the historical staging plan unless persistent staging is explicitly enabled.

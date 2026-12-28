@@ -18,18 +18,24 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Test the staging cleanup ownership boundary
+        run: bash .github/scripts/test-temporary-staging.sh
       - uses: hashicorp/setup-terraform@v4.0.1
         with:
           terraform_version: '1.14.8'
           terraform_wrapper: false
       - name: Validate infrastructure modules
         run: |
-          for module in terraform/infrastructure terraform/production terraform/ecs-express; do
+          for module in terraform/infrastructure terraform/production terraform/ecs-express terraform/production-app-foundation terraform/production-app; do
             terraform -chdir="$module" init -backend=false -input=false -lockfile=readonly
             terraform -chdir="$module" fmt -check -recursive
             terraform -chdir="$module" validate
           done
-      - name: Production plan simulation (mock AWS, no credentials)
-        run: terraform -chdir=terraform/production test
+      - name: Deployment plan simulation (mock AWS, no credentials)
+        run: |
+          terraform -chdir=terraform/production test
+          terraform -chdir=terraform/production-app-foundation test
+          terraform -chdir=terraform/production-app test
+          terraform -chdir=terraform/ecs-express test
       - name: Report validation
         run: echo 'Terraform configuration and mocked production plan validated. Real AWS plan is produced on manual production dispatch.' >> "$GITHUB_STEP_SUMMARY"

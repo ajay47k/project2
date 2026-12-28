@@ -1,0 +1,232 @@
+name: Release Production App
+
+on:
+  workflow_call:
+    inputs:
+      image_uri:
+        description: 'Immutable ECR image verified by the staging deployment job'
+        type: string
+        required: true
+    outputs:
+      service_url:
+        description: 'Verified HTTPS endpoint of the production application'
+        value: ${{ jobs.apply.outputs.service_url }}
+  workflow_dispatch:
+    inputs:
+      rollback_run_id:
+        description: 'GitHub run ID of a previously verified production app release'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: project2-production-app-release
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-2
+  TF_IN_AUTOMATION: 'true'
+  TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+  TF_STATE_KEY: project2/app/production.tfstate
+  PLAN_KEY: project2/app/production-plans/${{ github.run_id }}-${{ github.run_attempt }}.tfplan
+  RELEASE_PREFIX: project2/app/production-releases
+
+jobs:
+  plan:
+    name: Plan production app release
+    if: >-
+      github.repository == 'ajay47k/project2' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      ((github.event_name == 'push' &&
+        github.workflow_ref == 'ajay47k/project2/.github/workflows/cd.yml@refs/heads/main' &&
+        vars.ENABLE_CONTINUOUS_DEPLOYMENT == 'true') ||
+       (github.event_name == 'workflow_dispatch' &&
+        github.workflow_ref == 'ajay47k/project2/.github/workflows/release-production-app.yml@refs/heads/main'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    outputs:
+      image_uri: ${{ steps.release.outputs.image_uri }}
+      source_sha: ${{ steps.release.outputs.source_sha }}
+      plan_key: ${{ steps.plan.outputs.key }}
+      plan_checksum: ${{ steps.plan.outputs.checksum }}
+      verify_action: ${{ steps.plan.outputs.verify_action }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify protected main and automatic deployment environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          environment_api="repos/$GITHUB_REPOSITORY/environments/production-app"
+          if ! gh api "$environment_api" | jq -e '
+            .deployment_branch_policy.custom_branch_policies == true and
+            .deployment_branch_policy.protected_branches == false and
+            all(.protection_rules[]?; .type == "branch_policy")
+          ' >/dev/null; then
+            echo "::error::production-app must use selected deployment branches without reviewer, timer or custom protection rules."
+            exit 1
+          fi
+          policies="$(gh api --paginate "$environment_api/deployment-branch-policies" --jq '.branch_policies[] | [.type,.name] | @tsv')"
+          if [[ "$policies" != $'branch\tmain' ]]; then
+            echo "::error::production-app must allow exactly one deployment rule, the main branch."
+            exit 1
+          fi
+          main_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::This run was superseded by a newer main commit. Start from the current main tip."
+            exit 1
+          fi
+          test "$TF_STATE_BUCKET" = 'project2-tfstate-490084508871-us-east-2'
+
+      - uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::490084508871:role/project2-production-app-plan
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: '490084508871'
+
+      - name: Resolve the staging-verified release or a previous production release
+        id: release
+        env:
+          STAGED_IMAGE: ${{ inputs.image_uri }}
+          ROLLBACK_RUN_ID: ${{ inputs.rollback_run_id }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              test -n "$STAGED_IMAGE"
+              test -z "$ROLLBACK_RUN_ID"
+              image="$STAGED_IMAGE"
+              source_sha="$GITHUB_SHA"
+              ;;
+            workflow_dispatch)
+              test -z "$STAGED_IMAGE"
+              [[ "$ROLLBACK_RUN_ID" =~ ^[0-9]+$ ]]
+              receipt="$(aws s3 cp "s3://$TF_STATE_BUCKET/$RELEASE_PREFIX/$ROLLBACK_RUN_ID.json" - --only-show-errors)"
+              image="$(jq -er --arg id "$ROLLBACK_RUN_ID" 'select(.run_id == $id) | .image_uri' <<< "$receipt")"
+              source_sha="$(jq -er '.source_sha' <<< "$receipt")"
+              ;;
+            *)
+              echo "::error::Unsupported production release event."
+              exit 1
+              ;;
+          esac
+          [[ "$image" =~ ^490084508871\.dkr\.ecr\.us-east-2\.amazonaws\.com/simple-flask-app@sha256:[a-f0-9]{64}$ ]]
+          [[ "$source_sha" =~ ^[a-f0-9]{40}$ ]]
+          digest="${image#*@}"
+          found="$(aws ecr describe-images --repository-name simple-flask-app --image-ids "imageDigest=$digest" --query 'imageDetails[0].imageDigest' --output text)"
+          test "$found" = "$digest"
+          printf 'image_uri=%s\nsource_sha=%s\n' "$image" "$source_sha" >> "$GITHUB_OUTPUT"
+
+      - uses: hashicorp/setup-terraform@v4.0.1
+        with:
+          terraform_version: '1.14.8'
+          terraform_wrapper: false
+
+      - name: Generate and preserve the exact plan
+        id: plan
+        working-directory: terraform/production-app
+        env:
+          TF_VAR_ecr_image_identifier: ${{ steps.release.outputs.image_uri }}
+          SOURCE_SHA: ${{ steps.release.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          terraform init -input=false -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=$TF_STATE_KEY" \
+            -backend-config="region=$AWS_REGION" -backend-config="encrypt=true" -backend-config="use_lockfile=true"
+          terraform validate
+          plan="$RUNNER_TEMP/production-app.tfplan"
+          terraform plan -input=false -lock=false -out="$plan"
+          verify_action="$(terraform show -json "$plan" | jq -er '
+            [.resource_changes[]? | select(.mode == "managed") | .change.actions] as $changes
+            | if all($changes[]; . == ["create"] or . == ["update"] or . == ["no-op"]) then
+                if any($changes[]; . != ["no-op"]) then "verify" else "verify-active" end
+              else error("Production plans can only create, update, or leave resources unchanged.")
+              end
+          ')"
+          aws s3 cp "$plan" "s3://$TF_STATE_BUCKET/$PLAN_KEY" --sse AES256 --only-show-errors
+          printf 'key=%s\nchecksum=%s\nverify_action=%s\n' "$PLAN_KEY" "$(sha256sum "$plan" | cut -d ' ' -f 1)" "$verify_action" >> "$GITHUB_OUTPUT"
+          {
+            printf '### Production app release plan\n\nCommit: `%s`\n\nImage: `%s`\n\n' "$SOURCE_SHA" "$TF_VAR_ecr_image_identifier"
+            echo '```text'
+            terraform show -no-color "$plan"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  apply:
+    name: Apply and verify production app release
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: production-app
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      service_url: ${{ steps.verify.outputs.service_url }}
+    defaults:
+      run:
+        working-directory: terraform/production-app
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::490084508871:role/project2-production-app-deploy
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: '490084508871'
+
+      - uses: hashicorp/setup-terraform@v4.0.1
+        with:
+          terraform_version: '1.14.8'
+          terraform_wrapper: false
+
+      - name: Apply the checked release plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED_PLAN_KEY: ${{ needs.plan.outputs.plan_key }}
+          PLAN_CHECKSUM: ${{ needs.plan.outputs.plan_checksum }}
+        run: |
+          set -euo pipefail
+          terraform init -input=false -lockfile=readonly \
+            -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=$TF_STATE_KEY" \
+            -backend-config="region=$AWS_REGION" -backend-config="encrypt=true" -backend-config="use_lockfile=true"
+          plan="$RUNNER_TEMP/production-app.tfplan"
+          [[ "$APPROVED_PLAN_KEY" =~ ^project2/app/production-plans/$GITHUB_RUN_ID-[0-9]+\.tfplan$ ]]
+          [[ "$PLAN_CHECKSUM" =~ ^[a-f0-9]{64}$ ]]
+          aws s3 cp "s3://$TF_STATE_BUCKET/$APPROVED_PLAN_KEY" "$plan" --only-show-errors
+          printf '%s  %s\n' "$PLAN_CHECKSUM" "$plan" | sha256sum --check --status
+          main_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::This plan was superseded by a newer main commit."
+            exit 1
+          fi
+          terraform apply -input=false -lock-timeout=5m "$plan"
+
+      - name: Verify rollout and record the known-good release
+        id: verify
+        env:
+          IMAGE_URI: ${{ needs.plan.outputs.image_uri }}
+          SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
+          VERIFY_ACTION: ${{ needs.plan.outputs.verify_action }}
+        run: |
+          set -euo pipefail
+          service="$(terraform output -raw service_arn)"
+          url="$(terraform output -raw service_url)"
+          [[ "$url" == https://* ]] || url="https://$url"
+          bash "$GITHUB_WORKSPACE/.github/scripts/ecs-release.sh" project2-production-app "$service" "$VERIFY_ACTION" "$IMAGE_URI" "$url"
+          jq -n --arg run_id "$GITHUB_RUN_ID" --arg image_uri "$IMAGE_URI" --arg source_sha "$SOURCE_SHA" \
+            '{run_id: $run_id, image_uri: $image_uri, source_sha: $source_sha}' \
+            | aws s3 cp - "s3://$TF_STATE_BUCKET/$RELEASE_PREFIX/$GITHUB_RUN_ID.json" --sse AES256 --only-show-errors
+          printf 'service_url=%s\n' "$url" >> "$GITHUB_OUTPUT"
+          printf '### Verified production release\n\nRun ID: `%s`\n\nImage: `%s`\n\nEndpoint: `%s`\n' "$GITHUB_RUN_ID" "$IMAGE_URI" "$url" >> "$GITHUB_STEP_SUMMARY"

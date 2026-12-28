@@ -23,8 +23,45 @@ variable "ecr_image_identifier" {
   }
 }
 
+variable "rehearse_failed_rollout" {
+  description = "Serve synthetic HTTP errors during an ephemeral staging rehearsal."
+  type        = bool
+  default     = false
+}
+
+variable "staging_run_owner" {
+  description = "GitHub run ID and attempt for a temporary staging deployment. Empty uses the historical shared staging resource names."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.staging_run_owner == "" || can(regex("^[0-9]+-[0-9]+$", var.staging_run_owner))
+    error_message = "Use a numeric GitHub run ID and attempt separated by a dash."
+  }
+}
+
+locals {
+  temporary_name = "project2-stage-${var.staging_run_owner}"
+  run_tags       = var.staging_run_owner == "" ? {} : { Project2Run = var.staging_run_owner }
+
+  # Keep ALB probes healthy so the canary receives traffic and triggers the
+  # managed rollout alarm. The temporary deployment guard isolates this mode.
+  rehearsal_app = <<-PYTHON
+    from wsgiref.simple_server import make_server
+
+    def application(environ, start_response):
+        is_health_check = environ.get("HTTP_USER_AGENT") == "ELB-HealthChecker/2.0"
+        status = "200 OK" if is_health_check else "503 Service Unavailable"
+        start_response(status, [("Content-Type", "text/plain")])
+        return [b"Temporary staging rollback rehearsal"]
+
+    make_server("0.0.0.0", 8080, application).serve_forever()
+  PYTHON
+}
+
 resource "aws_ecs_cluster" "staging" {
-  name = "project2-staging"
+  name = var.staging_run_owner == "" ? "project2-staging" : local.temporary_name
+  tags = local.run_tags
 }
 
 # Service roles are one-time AWS bootstrap resources; the GitHub role cannot create IAM roles.
@@ -37,18 +74,27 @@ data "aws_iam_role" "infrastructure" {
 }
 
 resource "aws_ecs_express_gateway_service" "staging" {
-  service_name            = "simple-flask-app-staging"
+  service_name            = var.staging_run_owner == "" ? "simple-flask-app-staging" : local.temporary_name
   cluster                 = aws_ecs_cluster.staging.name
   execution_role_arn      = data.aws_iam_role.execution.arn
   infrastructure_role_arn = data.aws_iam_role.infrastructure.arn
   cpu                     = "256"
   memory                  = "512"
   health_check_path       = "/"
-  wait_for_steady_state   = true
+  wait_for_steady_state   = !var.rehearse_failed_rollout
+  tags                    = local.run_tags
+
+  lifecycle {
+    precondition {
+      condition     = !var.rehearse_failed_rollout || var.staging_run_owner != ""
+      error_message = "A failing canary may only be created in run-owned temporary staging."
+    }
+  }
 
   primary_container {
     image          = var.ecr_image_identifier
     container_port = 8080
+    command        = var.rehearse_failed_rollout ? ["python", "-c", local.rehearsal_app] : null
   }
 
   # A single task for this learning/staging environment.
