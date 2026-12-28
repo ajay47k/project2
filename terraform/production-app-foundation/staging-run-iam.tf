@@ -137,7 +137,7 @@ resource "aws_iam_role_policy" "staging_run" {
         Effect    = "Allow"
         Action    = "iam:PassRole"
         Resource  = local.staging_task_roles[0]
-        Condition = { StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" } }
+        Condition = { StringEquals = { "iam:PassedToService" = ["ecs-tasks.amazonaws.com", "ecs.amazonaws.com"] } }
       },
       {
         Effect    = "Allow"
