@@ -12,8 +12,37 @@ latest_deployment() {
 
 verify_revision_image() {
   local revision="$1" image="$2"
-  aws ecs describe-service-revisions --service-revision-arns "$revision" --output json \
-    | jq -e --arg image "$image" 'any(.serviceRevisions[].containerImages[]; .image == $image)' >/dev/null
+  if ! aws ecs describe-service-revisions --service-revision-arns "$revision" --output json \
+    | jq -e --arg revision "$revision" --arg image "$image" \
+        --arg repository "${image%@*}" --arg digest "${image##*@}" '
+        any(.serviceRevisions[] | select(.serviceRevisionArn == $revision) | .containerImages[];
+          (.image == $repository and .imageDigest == $digest) or
+          (.image == $image and (.imageDigest == null or .imageDigest == $digest)))
+      ' >/dev/null; then
+    printf 'Could not confirm ECS revision %s uses %s\n' "$revision" "$image" >&2
+    return 1
+  fi
+}
+
+wait_for_deployment() {
+  local previous_deployment="$1" deployment status deployment_arn attempt
+  for ((attempt = 0; attempt < 40; attempt++)); do
+    deployment="$(latest_deployment)" || return 1
+    status="$(jq -r '.status // ""' <<< "$deployment")" || return 1
+    deployment_arn="$(jq -r '.serviceDeploymentArn // ""' <<< "$deployment")" || return 1
+    if [[ -n "$deployment_arn" && "$deployment_arn" != "$previous_deployment" ]]; then
+      case "$status" in
+        ''|PENDING|IN_PROGRESS|ROLLBACK_REQUESTED|ROLLBACK_IN_PROGRESS) ;;
+        *)
+          printf '%s\n' "$deployment"
+          return 0
+          ;;
+      esac
+    fi
+    sleep 15
+  done
+  printf 'Timed out waiting for ECS release: %s/%s (%s)\n' "$cluster" "$service" "$status" >&2
+  return 1
 }
 
 smoke_test() {
@@ -33,7 +62,7 @@ case "$action" in
   verify|verify-active)
     image="$4"
     url="$5"
-    deployment="$(latest_deployment)"
+    deployment="$(wait_for_deployment "${6:-}")"
     status="$(jq -er '.status' <<< "$deployment")"
     case "$status:$action" in
       SUCCESSFUL:*)
@@ -57,6 +86,8 @@ case "$action" in
     previous_deployment="$4"
     stable_image="$5"
     url="$6"
+    stable_revision="$(aws ecs describe-service-deployments --service-deployment-arns "$previous_deployment" --output json \
+      | jq -er '.serviceDeployments[0] | select(.status == "SUCCESSFUL") | .targetServiceRevision.arn')"
     rejected_deployment=''
     for ((attempt = 0; attempt < 80; attempt++)); do
       deployment="$(latest_deployment)"
@@ -66,11 +97,16 @@ case "$action" in
         status="$(jq -er '.status' <<< "$deployment")"
         case "$status" in
           ROLLBACK_SUCCESSFUL)
-            revision="$(aws ecs describe-service-deployments --service-deployment-arns "$arn" \
-              --query 'serviceDeployments[0].rollback.serviceRevisionArn' --output text)"
+            rejected="$(aws ecs describe-service-deployments --service-deployment-arns "$arn" --output json)"
+            revision="$(jq -er '.serviceDeployments[0].rollback.serviceRevisionArn' <<< "$rejected")"
+            if [[ "$revision" != "$stable_revision" ]]; then
+              printf 'ECS restored %s instead of the previous healthy revision %s\n' "$revision" "$stable_revision" >&2
+              exit 1
+            fi
             verify_revision_image "$revision" "$stable_image"
             smoke_test "$url"
-            printf 'Verified rollback of %s to %s\n' "$arn" "$stable_image"
+            printf 'Verified rollback of %s to %s (%s)\n' "$arn" "$revision" "$stable_image"
+            jq -c '.serviceDeployments[0] | {reason: .rollback.reason, alarms: .alarms.triggeredAlarmNames}' <<< "$rejected"
             exit 0
             ;;
           SUCCESSFUL|STOPPED|ROLLBACK_FAILED)
